@@ -108,7 +108,7 @@ type IncidentFilter struct {
 func (s *Store) Incidents(f IncidentFilter) ([]*Incident, error) {
 	var out []*Incident
 	err := s.fsm.withDB(func(db *sql.DB) error {
-		q := `SELECT id,title,impact,state,created,updated,resolved,postmortem_url,author FROM incidents`
+		q := `SELECT id,title,impact,state,created,updated,resolved,postmortem_url,author,recorded FROM incidents`
 		var conds []string
 		var args []any
 		if f.OpenOnly {
@@ -140,7 +140,7 @@ func (s *Store) Incidents(f IncidentFilter) ([]*Incident, error) {
 		}
 		for rows.Next() {
 			var i Incident
-			if err := rows.Scan(&i.ID, &i.Title, &i.Impact, &i.State, &i.Created, &i.Updated, &i.Resolved, &i.PostmortemURL, &i.Author); err != nil {
+			if err := rows.Scan(&i.ID, &i.Title, &i.Impact, &i.State, &i.Created, &i.Updated, &i.Resolved, &i.PostmortemURL, &i.Author, &i.Recorded); err != nil {
 				rows.Close()
 				return err
 			}
@@ -195,8 +195,8 @@ func (s *Store) Incident(id string) (*Incident, error) {
 	var out *Incident
 	err := s.fsm.withDB(func(db *sql.DB) error {
 		var i Incident
-		err := db.QueryRow(`SELECT id,title,impact,state,created,updated,resolved,postmortem_url,author FROM incidents WHERE id=?`, id).
-			Scan(&i.ID, &i.Title, &i.Impact, &i.State, &i.Created, &i.Updated, &i.Resolved, &i.PostmortemURL, &i.Author)
+		err := db.QueryRow(`SELECT id,title,impact,state,created,updated,resolved,postmortem_url,author,recorded FROM incidents WHERE id=?`, id).
+			Scan(&i.ID, &i.Title, &i.Impact, &i.State, &i.Created, &i.Updated, &i.Resolved, &i.PostmortemURL, &i.Author, &i.Recorded)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
 		}

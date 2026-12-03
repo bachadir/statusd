@@ -94,8 +94,15 @@ func parseTemplates() (map[string]*template.Template, error) {
 			}
 			return *f
 		},
+		"seq": func(n int) []int {
+			out := make([]int, n)
+			for i := range out {
+				out[i] = i
+			}
+			return out
+		},
 	}
-	pages := []string{"dashboard", "component", "incidents", "incident", "maintenances", "maintenance", "announcements", "announcement", "audit", "settings", "error"}
+	pages := []string{"dashboard", "component", "incidents", "incident", "record", "maintenances", "maintenance", "announcements", "announcement", "audit", "settings", "error"}
 	out := map[string]*template.Template{}
 	for _, p := range pages {
 		t, err := template.New("layout.html").Funcs(funcs).ParseFS(assets, "templates/layout.html", "templates/"+p+".html")
@@ -194,6 +201,9 @@ func (a *Admin) Handler() http.Handler {
 	mux.Handle("GET /incidents", view(a.incidents))
 	mux.Handle("GET /incidents/new", edit(a.incidentForm))
 	mux.Handle("POST /incidents", edit(a.saveIncident))
+	mux.Handle("GET /incidents/record", edit(a.recordForm))
+	mux.Handle("POST /incidents/record", edit(a.recordIncident))
+	mux.Handle("POST /incidents/{id}/times", edit(a.setIncidentTimes))
 	mux.Handle("GET /incidents/{id}", view(a.incident))
 	mux.Handle("POST /incidents/{id}", edit(a.saveIncident))
 	mux.Handle("POST /incidents/{id}/updates", edit(a.addIncidentUpdate))
@@ -530,7 +540,122 @@ func (a *Admin) incident(w http.ResponseWriter, r *http.Request, s *Session) {
 		a.fail(w, r, s, err)
 		return
 	}
-	a.render(w, r, s, http.StatusOK, "incident", map[string]any{"Title": inc.Title, "Inc": inc, "Cat": a.Cat})
+	a.render(w, r, s, http.StatusOK, "incident", map[string]any{"Title": inc.Title, "Inc": inc, "Cat": a.Cat,
+		"TimesReady": a.Node.ClusterSupports(r.Context(), "record_incident")})
+}
+
+// recordRows is how many timeline rows the "record a past incident" form offers.
+const recordRows = 5
+
+func (a *Admin) recordForm(w http.ResponseWriter, r *http.Request, s *Session) {
+	inc := &store.Incident{Impact: "minor"}
+	if c := r.URL.Query().Get("component"); c != "" {
+		inc.Components = []string{c}
+	}
+	a.render(w, r, s, http.StatusOK, "record", map[string]any{"Title": "Record a past incident", "Inc": inc, "Cat": a.Cat,
+		"Rows": recordRows, "Last": recordRows - 1, "Ready": a.Node.ClusterSupports(r.Context(), "record_incident")})
+}
+
+// recordIncident saves a past incident with its whole timeline in one command.
+// Timeline rows arrive as parallel u_ts / u_state / u_body fields; empty rows
+// are skipped.
+func (a *Admin) recordIncident(w http.ResponseWriter, r *http.Request, s *Session) {
+	if !a.Node.ClusterSupports(r.Context(), "record_incident") {
+		a.fail(w, r, s, fmt.Errorf("%w: not every node runs a version that can record past incidents yet; try again after the deploy finishes", store.ErrValidation))
+		return
+	}
+	comps, err := a.validComponents(r.PostForm["components"])
+	if err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	d := store.RecordIncident{
+		ID: newID("inc"), Title: strings.TrimSpace(r.PostFormValue("title")), Impact: r.PostFormValue("impact"),
+		PostmortemURL: strings.TrimSpace(r.PostFormValue("postmortem_url")), Components: comps,
+	}
+	if v := r.PostFormValue("started"); v != "" {
+		if d.Started, err = parseUTC(v); err != nil {
+			a.fail(w, r, s, err)
+			return
+		}
+	}
+	tss, states, bodies := r.PostForm["u_ts"], r.PostForm["u_state"], r.PostForm["u_body"]
+	if len(tss) != len(states) || len(tss) != len(bodies) {
+		a.fail(w, r, s, fmt.Errorf("%w: incomplete timeline", store.ErrValidation))
+		return
+	}
+	for k := range tss {
+		ts, body := strings.TrimSpace(tss[k]), strings.TrimSpace(bodies[k])
+		if ts == "" && body == "" {
+			continue
+		}
+		if ts == "" || body == "" {
+			a.fail(w, r, s, fmt.Errorf("%w: timeline row %d needs both a time and a text", store.ErrValidation, k+1))
+			return
+		}
+		at, err := parseUTC(ts)
+		if err != nil {
+			a.fail(w, r, s, err)
+			return
+		}
+		d.Updates = append(d.Updates, store.IncidentUpdate{ID: newID("upd"), TS: at, State: states[k], Body: body})
+	}
+	if err := d.Validate(); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	if err := a.submit(r, s, store.CmdRecordIncident, d); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	a.redirect(w, r, "/incidents/"+d.ID, "Past incident recorded")
+}
+
+// setIncidentTimes corrects the start and update times. The form sends every
+// time at minute precision; only the ones that changed are submitted, so
+// untouched times keep their seconds.
+func (a *Admin) setIncidentTimes(w http.ResponseWriter, r *http.Request, s *Session) {
+	if !a.Node.ClusterSupports(r.Context(), "record_incident") {
+		a.fail(w, r, s, fmt.Errorf("%w: not every node runs a version that can correct times yet; try again after the deploy finishes", store.ErrValidation))
+		return
+	}
+	inc, err := a.Store.Incident(r.PathValue("id"))
+	if err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	d := store.SetIncidentTimes{ID: inc.ID, Updates: map[string]int64{}}
+	if v := r.PostFormValue("started"); v != "" && v != tsInput(inc.Created) {
+		if d.Started, err = parseUTC(v); err != nil {
+			a.fail(w, r, s, err)
+			return
+		}
+	}
+	for _, u := range inc.Updates {
+		v := r.PostFormValue("ts_" + u.ID)
+		if v == "" || v == tsInput(u.TS) {
+			continue
+		}
+		at, err := parseUTC(v)
+		if err != nil {
+			a.fail(w, r, s, err)
+			return
+		}
+		d.Updates[u.ID] = at
+	}
+	if d.Started == 0 && len(d.Updates) == 0 {
+		a.redirect(w, r, "/incidents/"+inc.ID, "No times changed")
+		return
+	}
+	if err := d.Validate(); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	if err := a.submit(r, s, store.CmdSetIncidentTimes, d); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	a.redirect(w, r, "/incidents/"+inc.ID, "Times corrected")
 }
 
 func (a *Admin) validComponents(ids []string) ([]string, error) {

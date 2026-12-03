@@ -267,13 +267,25 @@ pushes to `main` and tags builds `ghcr.io/<owner>/<repo>` and `ghcr.io/<owner>/<
 
 Group names are configurable (`admin.oidc.*_groups`).
 
+### Past incidents and corrected times
+
+- **Record a past incident** (Incidents → *Record past incident*, editors): for an incident that is over and
+  wasn't posted at the time. Title, impact, components, an optional start time and a timeline of dated updates
+  (the latest must be *resolved*), saved in one step. It lands in the history under the month it **started**,
+  and the public page labels it "recorded afterwards" (`recorded` in the API). Component statuses, uptime and
+  webhooks are not affected.
+- **Correct times** (on any incident's page, editors): move the start or any update's time, e.g. when an
+  incident was opened late. The state and resolved time follow the corrected order; the change is in the audit log.
+- Both use replicated commands that older builds don't know, so the panel only offers them once **every full
+  node** reports support (`features` in `/internal/v1/health`). Upgrade the witness first, then the full nodes.
+
 ## Public API
 
 | Endpoint | Cache | Content |
 |---|---|---|
 | `GET /api/v1/status.json` | 30 s | overall status, groups and components (status, source, freshness), announcements, active and recent incidents and maintenances, `data_as_of`, `stale` |
 | `GET /api/v1/incidents.json?month=YYYY-MM` | 60 s | incident history |
-| `GET /api/v1/incidents/{id}` | 60 s | one incident |
+| `GET /api/v1/incidents/{id}` | 60 s | one incident. Incidents entered after the event carry `recorded` (when they were entered); `created` is when they started |
 | `GET /api/v1/maintenances.json?month=YYYY-MM` | 60 s | maintenance history |
 | `GET /api/v1/uptime.json?days=90` | 300 s | daily uptime per component (major outage counts 100 %, partial 30 %, maintenance excluded) |
 | `GET /healthz` | none | 200 only with a raft leader and fresh data (use it as the load balancer health check) |

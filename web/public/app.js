@@ -96,7 +96,7 @@
     var ups = showAll ? i.updates : i.updates.slice(0, 3);
     return h('article', { class: 'card inc ' + i.impact },
       h('h3', { text: i.title }),
-      h('div', { class: 'meta', text: (i.state.charAt(0).toUpperCase() + i.state.slice(1)) + ' · started ' + fmtTime(i.created) + (i.resolved ? ' · resolved ' + fmtTime(i.resolved) : '') }),
+      h('div', { class: 'meta', text: (i.state.charAt(0).toUpperCase() + i.state.slice(1)) + ' · started ' + fmtTime(i.created) + (i.resolved ? ' · resolved ' + fmtTime(i.resolved) : '') + (i.recorded ? ' · recorded afterwards, ' + fmtTime(i.recorded) : '') }),
       h('ul', { class: 'updates' }, ups.map(function (u) {
         return h('li', null, h('b', { text: u.state }), ' ', h('span', { class: 'muted', text: '— ' + fmtTime(u.ts) }), h('p', { text: u.body }));
       })),

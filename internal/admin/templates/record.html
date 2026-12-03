@@ -1,0 +1,33 @@
+{{define "content"}}
+{{$u := .User}}{{$i := .Data.Inc}}{{$last := .Data.Last}}
+<p><a href="/incidents">← Incidents</a></p>
+<h1>Record a past incident</h1>
+<p class="muted">For an incident that's already over and wasn't posted at the time. It goes into the public history under the month it started, marked as recorded afterwards. Component statuses, uptime and webhooks are not affected.</p>
+{{if not .Data.Ready}}<p class="card"><b>Not available yet.</b> Not every node runs a version that can record past incidents; this becomes available once all nodes are updated.</p>{{end}}
+<section class="card">
+  <form method="post" action="/incidents/record" class="stack">
+    <input type="hidden" name="csrf" value="{{$u.CSRF}}">
+    <label>Title (public) <input name="title" required maxlength="200"></label>
+    <label>Impact <select name="impact">{{range impacts}}<option {{if eq . $i.Impact}}selected{{end}}>{{.}}</option>{{end}}</select></label>
+    <label>Started (UTC, optional) <input type="datetime-local" name="started"></label>
+    <p class="muted">When the problem began, if that was before the first update. Empty = the first update's time.</p>
+    <fieldset><legend>Timeline (public, UTC)</legend>
+      <p class="muted">Rows are put in time order when saved; the latest must be "resolved". Empty rows are ignored.</p>
+      {{range $k := seq .Data.Rows}}
+      <div class="stack">
+        <label>Time <input type="datetime-local" name="u_ts" {{if or (eq $k 0) (eq $k $last)}}required{{end}}></label>
+        <label>State <select name="u_state">{{range incStates}}<option value="{{.}}" {{if eq $k 0}}{{if eq . "investigating"}}selected{{end}}{{else if eq $k $last}}{{if eq . "resolved"}}selected{{end}}{{else}}{{if eq . "identified"}}selected{{end}}{{end}}>{{.}}</option>{{end}}</select></label>
+        <label>Update <textarea name="u_body" rows="2" {{if or (eq $k 0) (eq $k $last)}}required{{end}}></textarea></label>
+      </div>
+      {{end}}
+    </fieldset>
+    <label>Postmortem URL (optional) <input name="postmortem_url" type="url" placeholder="https://"></label>
+    <fieldset><legend>Affected components</legend>
+      {{range .Data.Cat.Groups}}<details><summary>{{.Name}}</summary>
+        {{range .Components}}<label class="check"><input type="checkbox" name="components" value="{{.ID}}"> {{.Name}}</label>{{end}}
+      </details>{{end}}
+    </fieldset>
+    <button class="primary" {{if not .Data.Ready}}disabled{{end}}>Record incident</button>
+  </form>
+</section>
+{{end}}

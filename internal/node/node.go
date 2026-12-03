@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -50,7 +51,21 @@ type Node struct {
 	lastTransfer  time.Time
 	ticks         uint64
 	tickErrors    uint64
+
+	featMu   sync.Mutex
+	featSeen map[string]featureCheck
 }
+
+type featureCheck struct {
+	ok bool
+	at time.Time
+}
+
+// Features lists the replicated commands this build added after the first
+// release. Nodes still on an older build reject them, which would leave the
+// cluster disagreeing, so a form that submits one is only offered once every
+// full node reports the feature (the witness is always deployed first).
+var Features = []string{"record_incident"}
 
 func New(cfg Config, st *store.Store, col *collector.Collector, cat *catalog.Catalog, log *slog.Logger) *Node {
 	if cfg.Interval <= 0 {
@@ -230,10 +245,11 @@ type HealthReport struct {
 	HealthySources int                `json:"healthy_sources"`
 	TotalSources   int                `json:"total_sources"`
 	Sources        []collector.Health `json:"sources"`
+	Features       []string           `json:"features,omitempty"`
 }
 
 func (n *Node) Health() HealthReport {
-	r := HealthReport{Node: n.Store.NodeID(), Witness: n.cfg.Witness}
+	r := HealthReport{Node: n.Store.NodeID(), Witness: n.cfg.Witness, Features: Features}
 	if n.Col == nil {
 		return r
 	}
@@ -245,6 +261,41 @@ func (n *Node) Health() HealthReport {
 		}
 	}
 	return r
+}
+
+// ClusterSupports reports whether every full node (this one included) runs a
+// build with the feature. Answers are cached for 30 s; an unreachable peer
+// counts as "no", so the form stays hidden until the cluster is healthy.
+func (n *Node) ClusterSupports(ctx context.Context, feature string) bool {
+	n.featMu.Lock()
+	if c, ok := n.featSeen[feature]; ok && time.Since(c.at) < 30*time.Second {
+		n.featMu.Unlock()
+		return c.ok
+	}
+	n.featMu.Unlock()
+	ok := slices.Contains(Features, feature)
+	for _, p := range n.Store.Peers() {
+		if !ok {
+			break
+		}
+		if p.Witness || p.ID == n.Store.NodeID() || p.API == "" {
+			continue
+		}
+		var theirs HealthReport
+		if err := n.internalGet(ctx, p.API+"/internal/v1/health", &theirs); err != nil {
+			n.log.Warn("peer feature check failed", "peer", p.ID, "err", err)
+			ok = false
+			break
+		}
+		ok = slices.Contains(theirs.Features, feature)
+	}
+	n.featMu.Lock()
+	if n.featSeen == nil {
+		n.featSeen = map[string]featureCheck{}
+	}
+	n.featSeen[feature] = featureCheck{ok: ok, at: time.Now()}
+	n.featMu.Unlock()
+	return ok
 }
 
 // ProbeSources makes followers keep their source health current (they don't

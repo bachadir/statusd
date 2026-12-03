@@ -1,8 +1,10 @@
 {{define "content"}}
 {{$u := .User}}{{$i := .Data.Inc}}{{$new := .Data.New}}
 <p><a href="/incidents">← Incidents</a></p>
-<h1>{{if $new}}New incident{{else}}{{$i.Title}} <span class="pill st-{{$i.State}}">{{$i.State}}</span>{{end}}</h1>
+<h1>{{if $new}}New incident{{else}}{{$i.Title}} <span class="pill st-{{$i.State}}">{{$i.State}}</span>{{if $i.Recorded}} <span class="pill">recorded afterwards</span>{{end}}{{end}}</h1>
+{{if $new}}<p class="muted">Already over? <a href="/incidents/record">Record a past incident</a> instead.</p>{{end}}
 {{if not $new}}
+<p class="muted">Started {{ts $i.Created}}{{if $i.Resolved}} · resolved {{ts $i.Resolved}}{{end}}{{if $i.Recorded}} · recorded {{ts $i.Recorded}} by {{$i.Author}}, after the event{{end}}</p>
 <section class="card">
   <h2>Timeline (public)</h2>
   {{range $i.Updates}}<div class="update"><b class="st-{{.State}}">{{.State}}</b> <span class="muted">{{ts .TS}} · {{.Author}}</span><p class="pre">{{.Body}}</p></div>{{end}}
@@ -14,6 +16,19 @@
     <button class="primary">Post update</button>
   </form>{{end}}
 </section>
+{{if and (canEdit $u) .Data.TimesReady}}
+<section class="card">
+  <details><summary>Correct times (start and each update)</summary>
+  <form method="post" action="/incidents/{{$i.ID}}/times" class="stack">
+    <input type="hidden" name="csrf" value="{{$u.CSRF}}">
+    <label>Started (UTC) <input type="datetime-local" name="started" value="{{tsInput $i.Created}}" required></label>
+    {{range $i.Updates}}<label>{{.State}}: {{.Body}} (UTC) <input type="datetime-local" name="ts_{{.ID}}" value="{{tsInput .TS}}" required></label>{{end}}
+    <p class="muted">The start must be at or before the first update. The state and resolved time follow the corrected order.</p>
+    <button class="primary">Save times</button>
+  </form>
+  </details>
+</section>
+{{end}}
 {{end}}
 {{if canEdit $u}}
 <section class="card">

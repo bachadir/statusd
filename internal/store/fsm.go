@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -41,11 +42,45 @@ func openDB(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, fmt.Errorf("schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
 	if _, err := db.Exec(`INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', ?)`, strconv.Itoa(schemaVersion)); err != nil {
 		db.Close()
 		return nil, err
 	}
 	return db, nil
+}
+
+// migrate brings a database restored from an older snapshot up to the current
+// schema. CREATE TABLE IF NOT EXISTS leaves existing tables alone, so new
+// columns are added here.
+func migrate(db *sql.DB) error {
+	has, err := hasColumn(db, "incidents", "recorded")
+	if err != nil || has {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE incidents ADD COLUMN recorded INTEGER NOT NULL DEFAULT 0`)
+	return err
+}
+
+func hasColumn(db *sql.DB, table, col string) (bool, error) {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return false, err
+		}
+		if n == col {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // NewFSM creates a fresh database at path. Any previous file is removed: the
@@ -200,6 +235,24 @@ func apply(tx *sql.Tx, c *Command) error {
 			return err
 		}
 		return applyIncidentUpdate(tx, c, &d.IncidentUpdate)
+	case CmdRecordIncident:
+		var d RecordIncident
+		if err := json.Unmarshal(c.Data, &d); err != nil {
+			return err
+		}
+		if err := d.Validate(); err != nil {
+			return err
+		}
+		return applyRecordIncident(tx, c, &d)
+	case CmdSetIncidentTimes:
+		var d SetIncidentTimes
+		if err := json.Unmarshal(c.Data, &d); err != nil {
+			return err
+		}
+		if err := d.Validate(); err != nil {
+			return err
+		}
+		return applySetIncidentTimes(tx, c, &d)
 	case CmdDeleteIncident:
 		var d DeleteByID
 		if err := json.Unmarshal(c.Data, &d); err != nil {
@@ -457,26 +510,136 @@ func applyIncidentUpdate(tx *sql.Tx, c *Command, u *IncidentUpdate) error {
 		u.ID, u.IncidentID, ts, u.State, u.Body, c.Actor); err != nil {
 		return err
 	}
-	// The incident's state follows its latest update.
-	var latest string
-	if err := tx.QueryRow(`SELECT state FROM incident_updates WHERE incident_id=? ORDER BY ts DESC, rowid DESC LIMIT 1`, u.IncidentID).Scan(&latest); err != nil {
+	if err := rollupIncident(tx, u.IncidentID); err != nil {
 		return err
 	}
-	resolved := int64(0)
-	if latest == model.IncidentResolved {
-		resolved = ts
-		var prev int64
-		if err := tx.QueryRow(`SELECT resolved FROM incidents WHERE id=?`, u.IncidentID).Scan(&prev); err != nil {
-			return err
-		}
-		if prev != 0 {
-			resolved = prev
-		}
-	}
-	if _, err := tx.Exec(`UPDATE incidents SET state=?, updated=?, resolved=? WHERE id=?`, latest, c.TS, resolved, u.IncidentID); err != nil {
+	if _, err := tx.Exec(`UPDATE incidents SET updated=? WHERE id=?`, c.TS, u.IncidentID); err != nil {
 		return err
 	}
 	return audit(tx, c, u.IncidentID, u.State)
+}
+
+// rollupIncident derives an incident's state and resolved time from its
+// updates: the state is the latest update's; resolved is the first "resolved"
+// update after the last non-resolved one (so a reopened and re-resolved
+// incident ends at its final resolution, and a follow-up note after resolving
+// doesn't move it).
+func rollupIncident(tx *sql.Tx, id string) error {
+	var latest string
+	if err := tx.QueryRow(`SELECT state FROM incident_updates WHERE incident_id=? ORDER BY ts DESC, rowid DESC LIMIT 1`, id).Scan(&latest); err != nil {
+		return err
+	}
+	var resolved int64
+	if latest == model.IncidentResolved {
+		var lastOpen sql.NullInt64
+		if err := tx.QueryRow(`SELECT MAX(ts) FROM incident_updates WHERE incident_id=? AND state != ?`, id, model.IncidentResolved).Scan(&lastOpen); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(`SELECT MIN(ts) FROM incident_updates WHERE incident_id=? AND state = ? AND ts >= ?`,
+			id, model.IncidentResolved, lastOpen.Int64).Scan(&resolved); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(`UPDATE incidents SET state=?, resolved=? WHERE id=?`, latest, resolved, id)
+	return err
+}
+
+func applyRecordIncident(tx *sql.Tx, c *Command, d *RecordIncident) error {
+	var exists int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM incidents WHERE id=?`, d.ID).Scan(&exists); err != nil {
+		return err
+	}
+	if exists != 0 {
+		return verr("incident %s already exists", d.ID)
+	}
+	ups := append([]IncidentUpdate(nil), d.Updates...)
+	sort.SliceStable(ups, func(i, j int) bool { return ups[i].TS < ups[j].TS })
+	first, last := ups[0], ups[len(ups)-1]
+	if last.TS > c.TS {
+		return verr("update times can't be in the future")
+	}
+	if last.State != model.IncidentResolved {
+		return verr("the latest update of a past incident must be \"resolved\"")
+	}
+	started := d.Started
+	if started == 0 {
+		started = first.TS
+	}
+	if started > first.TS {
+		return verr("the start must be at or before the first update")
+	}
+	if _, err := tx.Exec(`INSERT INTO incidents(id,title,impact,state,created,updated,postmortem_url,author,recorded) VALUES(?,?,?,?,?,?,?,?,?)`,
+		d.ID, d.Title, d.Impact, last.State, started, last.TS, d.PostmortemURL, c.Actor, c.TS); err != nil {
+		return err
+	}
+	for _, comp := range d.Components {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO incident_components(incident_id, component) VALUES(?,?)`, d.ID, comp); err != nil {
+			return err
+		}
+	}
+	for _, u := range ups {
+		if _, err := tx.Exec(`INSERT INTO incident_updates(id,incident_id,ts,state,body,author) VALUES(?,?,?,?,?,?)`,
+			u.ID, d.ID, u.TS, u.State, u.Body, c.Actor); err != nil {
+			return verr("update %s: %v", u.ID, err)
+		}
+	}
+	if err := rollupIncident(tx, d.ID); err != nil {
+		return err
+	}
+	return audit(tx, c, d.ID, d.Title)
+}
+
+func applySetIncidentTimes(tx *sql.Tx, c *Command, d *SetIncidentTimes) error {
+	var created, recorded int64
+	err := tx.QueryRow(`SELECT created, recorded FROM incidents WHERE id=?`, d.ID).Scan(&created, &recorded)
+	if errors.Is(err, sql.ErrNoRows) {
+		return verr("incident %s not found", d.ID)
+	}
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(d.Updates))
+	for id := range d.Updates {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids) // deterministic order
+	for _, id := range ids {
+		ts := d.Updates[id]
+		if ts > c.TS {
+			return verr("update times can't be in the future")
+		}
+		res, err := tx.Exec(`UPDATE incident_updates SET ts=? WHERE id=? AND incident_id=?`, ts, id, d.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return verr("update %s is not part of incident %s", id, d.ID)
+		}
+	}
+	if d.Started != 0 {
+		if d.Started > c.TS {
+			return verr("the start can't be in the future")
+		}
+		created = d.Started
+	}
+	var firstTS, lastTS int64
+	if err := tx.QueryRow(`SELECT MIN(ts), MAX(ts) FROM incident_updates WHERE incident_id=?`, d.ID).Scan(&firstTS, &lastTS); err != nil {
+		return err
+	}
+	if created > firstTS {
+		return verr("the start must be at or before the first update (%s UTC)", time.Unix(firstTS, 0).UTC().Format("2006-01-02 15:04"))
+	}
+	updated := c.TS
+	if recorded != 0 {
+		updated = lastTS // a past incident's "last update" is its last timeline entry
+	}
+	if _, err := tx.Exec(`UPDATE incidents SET created=?, updated=? WHERE id=?`, created, updated, d.ID); err != nil {
+		return err
+	}
+	if err := rollupIncident(tx, d.ID); err != nil {
+		return err
+	}
+	return audit(tx, c, d.ID, "times corrected")
 }
 
 func maintenanceComponents(tx *sql.Tx, id string) ([]string, error) {

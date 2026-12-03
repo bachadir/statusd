@@ -19,6 +19,8 @@ const (
 	CmdUpsertIncident     = "upsert_incident"
 	CmdAddIncidentUpdate  = "add_incident_update"
 	CmdDeleteIncident     = "delete_incident"
+	CmdRecordIncident     = "record_incident"    // a past incident, entered after the event
+	CmdSetIncidentTimes   = "set_incident_times" // correct an incident's start or update times
 	CmdUpsertMaintenance  = "upsert_maintenance"
 	CmdDeleteMaintenance  = "delete_maintenance"
 	CmdUpsertAnnouncement = "upsert_announcement"
@@ -112,6 +114,7 @@ type Incident struct {
 	Resolved      int64            `json:"resolved"`
 	PostmortemURL string           `json:"postmortem_url"`
 	Author        string           `json:"author"`
+	Recorded      int64            `json:"recorded"` // when it was entered after the event (0 = reported live)
 	Components    []string         `json:"components"`
 	Updates       []IncidentUpdate `json:"updates,omitempty"`
 }
@@ -139,6 +142,32 @@ type UpsertIncident struct {
 type AddIncidentUpdate struct {
 	IncidentUpdate
 }
+
+// RecordIncident enters a past incident in one step, with its whole timeline.
+// The FSM checks the times against the command's timestamp (none in the future)
+// and requires the latest update to be "resolved".
+type RecordIncident struct {
+	ID            string           `json:"id"`
+	Title         string           `json:"title"`
+	Impact        string           `json:"impact"`
+	PostmortemURL string           `json:"postmortem_url"`
+	Components    []string         `json:"components"`
+	Started       int64            `json:"started"` // 0 = the first update's time
+	Updates       []IncidentUpdate `json:"updates"`
+}
+
+// SetIncidentTimes corrects an incident's start time and/or the times of some
+// of its updates (update ID -> new time). The start must stay at or before the
+// first update.
+type SetIncidentTimes struct {
+	ID      string           `json:"id"`
+	Started int64            `json:"started"` // 0 = unchanged
+	Updates map[string]int64 `json:"updates,omitempty"`
+}
+
+// MinIncidentTS is the earliest time an incident may be dated (2000-01-01, the
+// first month the public API serves).
+const MinIncidentTS int64 = 946684800
 
 type DeleteByID struct {
 	ID string `json:"id"`
@@ -198,6 +227,55 @@ func (u *UpsertIncident) Validate() error {
 	if u.FirstUpdate != nil {
 		if err := u.FirstUpdate.Validate(); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (d *RecordIncident) Validate() error {
+	up := UpsertIncident{ID: d.ID, Title: d.Title, Impact: d.Impact}
+	if err := up.Validate(); err != nil {
+		return err
+	}
+	if d.PostmortemURL != "" && !strings.HasPrefix(d.PostmortemURL, "https://") {
+		return verr("postmortem URL must start with https://")
+	}
+	if len(d.Updates) == 0 {
+		return verr("a past incident needs at least one update")
+	}
+	seen := map[string]bool{}
+	for i := range d.Updates {
+		u := &d.Updates[i]
+		if err := u.Validate(); err != nil {
+			return err
+		}
+		if seen[u.ID] {
+			return verr("duplicate update id %s", u.ID)
+		}
+		seen[u.ID] = true
+		if u.TS < MinIncidentTS {
+			return verr("every update needs a date and time from 2000 onwards")
+		}
+	}
+	if d.Started != 0 && d.Started < MinIncidentTS {
+		return verr("the start must be from 2000 onwards")
+	}
+	return nil
+}
+
+func (d *SetIncidentTimes) Validate() error {
+	if strings.TrimSpace(d.ID) == "" {
+		return verr("missing id")
+	}
+	if d.Started == 0 && len(d.Updates) == 0 {
+		return verr("nothing to change")
+	}
+	if d.Started != 0 && d.Started < MinIncidentTS {
+		return verr("the start must be from 2000 onwards")
+	}
+	for id, ts := range d.Updates {
+		if ts < MinIncidentTS {
+			return verr("update %s: the time must be from 2000 onwards", id)
 		}
 	}
 	return nil

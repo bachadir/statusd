@@ -4,7 +4,7 @@ package store
 // from the latest raft snapshot plus the log on every start, so the schema can
 // change freely between releases (bump schemaVersion; snapshots from an older
 // schema are migrated in migrate()).
-const schemaVersion = 1
+const schemaVersion = 2 // 2: incidents.recorded
 
 const schema = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS incidents (
   updated        INTEGER NOT NULL,
   resolved       INTEGER NOT NULL DEFAULT 0,
   postmortem_url TEXT    NOT NULL DEFAULT '',
-  author         TEXT    NOT NULL DEFAULT ''
+  author         TEXT    NOT NULL DEFAULT '',
+  recorded       INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS incidents_created ON incidents(created);
 

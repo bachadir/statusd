@@ -101,6 +101,7 @@ type Incident struct {
 	Created       time.Time        `json:"created"`
 	Updated       time.Time        `json:"updated"`
 	Resolved      *time.Time       `json:"resolved,omitempty"`
+	Recorded      *time.Time       `json:"recorded,omitempty"` // set when entered after the event
 	PostmortemURL string           `json:"postmortem_url,omitempty"`
 	Components    []ComponentRef   `json:"components"`
 	Updates       []IncidentUpdate `json:"updates"`
@@ -167,7 +168,7 @@ func (b *Builder) refs(ids []string) []ComponentRef {
 func (b *Builder) incident(i *store.Incident) Incident {
 	out := Incident{
 		ID: i.ID, Title: i.Title, Impact: i.Impact, State: i.State,
-		Created: unix(i.Created), Updated: unix(i.Updated), Resolved: unixPtr(i.Resolved),
+		Created: unix(i.Created), Updated: unix(i.Updated), Resolved: unixPtr(i.Resolved), Recorded: unixPtr(i.Recorded),
 		PostmortemURL: i.PostmortemURL, Components: b.refs(i.Components), Updates: []IncidentUpdate{},
 	}
 	for _, u := range i.Updates {
