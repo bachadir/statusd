@@ -257,7 +257,11 @@ CORS; useful as a preview before a CDN setup, or instead of one.
 `.github/workflows/ci.yml` runs the tests, validates the example catalogue, lints and renders the chart, and on
 pushes to `main` and tags builds `ghcr.io/<owner>/<repo>` and `ghcr.io/<owner>/<repo>/web`.
 
-## Control panel roles
+## Control panel
+
+The control panel is server-rendered HTML with light and dark theme support (`prefers-color-scheme`) behind OIDC.
+
+### Roles
 
 | Role | Default group | Can |
 |---|---|---|
@@ -266,6 +270,24 @@ pushes to `main` and tags builds `ghcr.io/<owner>/<repo>` and `ghcr.io/<owner>/<
 | admin | `status-admin` | plus deleting incidents and maintenances, and pausing automation |
 
 Group names are configurable (`admin.oidc.*_groups`).
+
+### Screenshots
+
+**Components overview** — open incidents, upcoming maintenances, Raft and Prometheus source health, and component statuses (automatic and manually overridden):
+
+![Control panel components overview](docs/screenshots/admin-dashboard.png)
+
+**Component detail** — manual status overrides, the "why" signal breakdown from the last Prometheus evaluation, signal definitions, and 90-day status history:
+
+![Control panel component detail](docs/screenshots/admin-component.png)
+
+**Incident management** — public timeline updates, time correction, and affected component links:
+
+![Control panel incident detail](docs/screenshots/admin-incident.png)
+
+**Audit log** — every override, incident update, maintenance, and announcement with actor and timestamp:
+
+![Control panel audit log](docs/screenshots/admin-audit.png)
 
 ### Past incidents and corrected times
 
