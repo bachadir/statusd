@@ -298,7 +298,14 @@ Group names are configurable (`admin.oidc.*_groups`).
   webhooks are not affected.
 - **Correct times** (on any incident's page, editors): move the start or any update's time, e.g. when an
   incident was opened late. The state and resolved time follow the corrected order; the change is in the audit log.
-- Both use replicated commands that older builds don't know, so the panel only offers them once **every full
+- **Correct history** (on a component's page, admins only): for a past period when the *published status was
+  wrong*, e.g. a broken check kept a component down that was really up. Pick the period (UTC, must have ended),
+  what it really was, optionally other components of the same group, and a reason. The status changes in that
+  period are replaced (the status in effect at its end continues after it), and the uptime bars move that
+  period's seconds to the corrected status. Real outages outside the period stay. Rows it writes show the source
+  `corrected`; the reason goes to the audit log. It doesn't touch incidents or send webhooks, and it can't change
+  the current status (use a manual status for that).
+- These use replicated commands that older builds don't know, so the panel only offers them once **every full
   node** reports support (`features` in `/internal/v1/health`). Upgrade the witness first, then the full nodes.
 
 ## Public API

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -244,6 +245,15 @@ func apply(tx *sql.Tx, c *Command) error {
 			return err
 		}
 		return applyRecordIncident(tx, c, &d)
+	case CmdCorrectHistory:
+		var d CorrectHistory
+		if err := json.Unmarshal(c.Data, &d); err != nil {
+			return err
+		}
+		if err := d.Validate(); err != nil {
+			return err
+		}
+		return applyCorrectHistory(tx, c, &d)
 	case CmdSetIncidentTimes:
 		var d SetIncidentTimes
 		if err := json.Unmarshal(c.Data, &d); err != nil {
@@ -760,4 +770,195 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	_ = db.QueryRow(`SELECT MAX(last_tick) FROM components`).Scan(&tick)
 	f.lastTick = tick.Int64
 	return nil
+}
+
+// SourceCorrected marks status_changes rows written by a history correction.
+const SourceCorrected = "corrected"
+
+// applyCorrectHistory: see CorrectHistory. Only closed windows (To <= now) can be
+// corrected; the live status is the override's job. Per component:
+//   - the timeline in [From, To) is replaced by one change to Status at From
+//     (skipped when that is already the status before From), and the status in
+//     effect at To is restored at To, so later history is untouched;
+//   - per UTC day, the seconds of the window spent in other statuses move to
+//     Status in the daily table (clamped to what was recorded).
+func applyCorrectHistory(tx *sql.Tx, c *Command, d *CorrectHistory) error {
+	if d.To > c.TS {
+		return verr("the window must have ended: use a manual status for the current state")
+	}
+	for _, id := range d.Components {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM components WHERE id=?`, id).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return verr("unknown component %s", id)
+		}
+		if err := correctComponent(tx, id, d.From, d.To, d.Status); err != nil {
+			return err
+		}
+	}
+	ids := append([]string(nil), d.Components...)
+	sort.Strings(ids)
+	detail := fmt.Sprintf("%s to %s UTC set to %s: %s", time.Unix(d.From, 0).UTC().Format("2006-01-02 15:04"),
+		time.Unix(d.To, 0).UTC().Format("2006-01-02 15:04"), d.Status, strings.TrimSpace(d.Reason))
+	return audit(tx, c, strings.Join(ids, ","), detail)
+}
+
+// statusAt returns the status in effect at ts (the last change at or before it), "" if none.
+func statusAt(tx *sql.Tx, id string, ts int64) (string, error) {
+	var st string
+	err := tx.QueryRow(`SELECT status FROM status_changes WHERE component=? AND ts<=? ORDER BY ts DESC, id DESC LIMIT 1`, id, ts).Scan(&st)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return st, err
+}
+
+func correctComponent(tx *sql.Tx, id string, from, to int64, target string) error {
+	// The old timeline inside the window, as segments [start, end) with their status.
+	type seg struct {
+		start, end int64
+		status     string
+	}
+	cur, err := statusAt(tx, id, from)
+	if err != nil {
+		return err
+	}
+	var segs []seg
+	start := from
+	rows, err := tx.Query(`SELECT ts, status FROM status_changes WHERE component=? AND ts>? AND ts<? ORDER BY ts, id`, id, from, to)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var ts int64
+		var st string
+		if err := rows.Scan(&ts, &st); err != nil {
+			rows.Close()
+			return err
+		}
+		if cur != "" && ts > start {
+			segs = append(segs, seg{start, ts, cur})
+		}
+		start, cur = ts, st
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if cur != "" && to > start {
+		segs = append(segs, seg{start, to, cur})
+	}
+	atTo := cur // the status in effect just before To, which continues after it unless a change sits at To
+
+	// Uptime bars: move each wrong segment's seconds, day by day.
+	for _, sg := range segs {
+		if sg.status == target {
+			continue
+		}
+		for a := sg.start; a < sg.end; {
+			dayEnd := (a/86400 + 1) * 86400
+			b := min(sg.end, dayEnd)
+			if err := moveDaily(tx, id, dayOf(a), sg.status, target, float64(b-a)); err != nil {
+				return err
+			}
+			a = b
+		}
+	}
+
+	// Timeline.
+	before, err := statusAt(tx, id, from-1)
+	if err != nil {
+		return err
+	}
+	var hasAtTo int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM status_changes WHERE component=? AND ts=?`, id, to).Scan(&hasAtTo); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM status_changes WHERE component=? AND ts>=? AND ts<?`, id, from, to); err != nil {
+		return err
+	}
+	if before != target {
+		if _, err := tx.Exec(`INSERT INTO status_changes(component,ts,status,source) VALUES(?,?,?,?)`, id, from, target, SourceCorrected); err != nil {
+			return err
+		}
+	}
+	if hasAtTo == 0 && atTo != "" && atTo != target {
+		if _, err := tx.Exec(`INSERT INTO status_changes(component,ts,status,source) VALUES(?,?,?,?)`, id, to, atTo, SourceCorrected); err != nil {
+			return err
+		}
+	}
+	// Uptime seconds are recorded per tick, so a window whose edges fall between
+	// ticks can leave a few seconds behind. If the corrected timeline has no time
+	// left in a moved status on a day, move the rest of that day's seconds too.
+	moved := map[[2]string]bool{}
+	for _, sg := range segs {
+		if sg.status == target {
+			continue
+		}
+		for a := sg.start; a < sg.end; a = (a/86400 + 1) * 86400 {
+			moved[[2]string{dayOf(a), sg.status}] = true
+		}
+	}
+	for k := range moved {
+		day, st := k[0], k[1]
+		left, err := statusTimeOnDay(tx, id, day, st)
+		if err != nil {
+			return err
+		}
+		if !left {
+			if err := moveDaily(tx, id, day, st, target, 1e12); err != nil {
+				return err
+			}
+		}
+	}
+	// "Since" follows the latest remaining change.
+	_, err = tx.Exec(`UPDATE components SET effective_since=COALESCE((SELECT MAX(ts) FROM status_changes WHERE component=?), effective_since) WHERE id=?`, id, id)
+	return err
+}
+
+// moveDaily moves up to sec seconds of day from status `from` to status `to`.
+func moveDaily(tx *sql.Tx, id, day, from, to string, sec float64) error {
+	var have float64
+	err := tx.QueryRow(`SELECT seconds FROM daily WHERE component=? AND day=? AND status=?`, id, day, from).Scan(&have)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	mv := min(sec, have)
+	if mv <= 0 {
+		return nil
+	}
+	if have-mv < 0.5 {
+		if _, err := tx.Exec(`DELETE FROM daily WHERE component=? AND day=? AND status=?`, id, day, from); err != nil {
+			return err
+		}
+	} else if _, err := tx.Exec(`UPDATE daily SET seconds=? WHERE component=? AND day=? AND status=?`, have-mv, id, day, from); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO daily(component,day,status,seconds) VALUES(?,?,?,?)
+		ON CONFLICT(component,day,status) DO UPDATE SET seconds = seconds + excluded.seconds`, id, day, to, mv)
+	return err
+}
+
+// statusTimeOnDay reports whether the timeline puts the component in status st
+// at any point of the UTC day.
+func statusTimeOnDay(tx *sql.Tx, id, day, st string) (bool, error) {
+	t, err := time.ParseInLocation("2006-01-02", day, time.UTC)
+	if err != nil {
+		return false, err
+	}
+	start, end := t.Unix(), t.Unix()+86400
+	at, err := statusAt(tx, id, start)
+	if err != nil {
+		return false, err
+	}
+	if at == st {
+		return true, nil
+	}
+	var n int
+	err = tx.QueryRow(`SELECT COUNT(*) FROM status_changes WHERE component=? AND ts>? AND ts<? AND status=?`, id, start, end, st).Scan(&n)
+	return n > 0, err
 }

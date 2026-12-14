@@ -65,7 +65,7 @@ type featureCheck struct {
 // release. Nodes still on an older build reject them, which would leave the
 // cluster disagreeing, so a form that submits one is only offered once every
 // full node reports the feature (the witness is always deployed first).
-var Features = []string{"record_incident"}
+var Features = []string{"record_incident", "correct_history"}
 
 func New(cfg Config, st *store.Store, col *collector.Collector, cat *catalog.Catalog, log *slog.Logger) *Node {
 	if cfg.Interval <= 0 {

@@ -49,5 +49,22 @@
   <table class="compact"><tr><th>Since</th><th>Status</th><th>Source</th></tr>
   {{range .Data.Changes}}<tr><td>{{ts .TS}}</td><td><span class="pill s-{{.Status}}">{{.Status}}</span></td><td>{{.Source}}</td></tr>
   {{else}}<tr><td colspan="3" class="muted">No changes recorded.</td></tr>{{end}}</table>
+  {{if and (isAdmin .User) .Data.HistoryReady}}
+  <details>
+    <summary>Correct history: the published status was wrong for a past period</summary>
+    <form method="post" action="/components/{{$r.C.ID}}/history" class="stack" data-confirm="Rewrite the public history for this period? The uptime bars and status changes change for everyone, and the correction is logged in the audit log.">
+      <input type="hidden" name="csrf" value="{{.User.CSRF}}">
+      <label>From (UTC) <input type="datetime-local" name="from" required data-utc></label>
+      <label>To (UTC, must be in the past) <input type="datetime-local" name="to" required data-utc></label>
+      <label>It really was <select name="status">{{range statuses}}<option value="{{.}}" {{if eq . "operational"}}selected{{end}}>{{label .}}</option>{{end}}</select></label>
+      {{if gt (len .Data.Siblings) 1}}<fieldset><legend>Also correct, same period</legend>
+        {{range .Data.Siblings}}{{if ne .ID $r.C.ID}}<label><input type="checkbox" name="also" value="{{.ID}}"> {{.Name}}</label>{{end}}{{end}}
+      </fieldset>{{end}}
+      <label>Reason (internal, audited) <input name="reason" required maxlength="500"></label>
+      <button class="primary">Correct history</button>
+      <p class="muted">Real outages outside the period are kept. For the current status, set a manual status instead.</p>
+    </form>
+  </details>
+  {{end}}
 </section>
 {{end}}

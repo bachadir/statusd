@@ -26,6 +26,7 @@ const (
 	CmdUpsertAnnouncement = "upsert_announcement"
 	CmdDeleteAnnouncement = "delete_announcement"
 	CmdWebhookDelivered   = "webhook_delivered"
+	CmdCorrectHistory     = "correct_history" // rewrite a closed window of component history
 )
 
 // Settings keys.
@@ -168,6 +169,48 @@ type SetIncidentTimes struct {
 // MinIncidentTS is the earliest time an incident may be dated (2000-01-01, the
 // first month the public API serves).
 const MinIncidentTS int64 = 946684800
+
+// CorrectHistory rewrites a past window of component history, for when the
+// published status was wrong (a broken check, not a real outage): the status
+// timeline in [From, To) becomes Status, and the seconds the uptime bars counted
+// in other statuses over that window move to Status. Admin only, audited.
+type CorrectHistory struct {
+	Components []string `json:"components"`
+	From       int64    `json:"from"`
+	To         int64    `json:"to"`
+	Status     string   `json:"status"`
+	Reason     string   `json:"reason"`
+}
+
+// MaxCorrectWindow bounds one correction (the uptime bars keep 90 days).
+const MaxCorrectWindow int64 = 31 * 86400
+
+func (d *CorrectHistory) Validate() error {
+	if len(d.Components) == 0 {
+		return verr("pick at least one component")
+	}
+	if len(d.Components) > 100 {
+		return verr("too many components")
+	}
+	for _, id := range d.Components {
+		if strings.TrimSpace(id) == "" {
+			return verr("empty component id")
+		}
+	}
+	if d.From < MinIncidentTS || d.To <= d.From {
+		return verr("the window must start from 2000 onwards and end after it starts")
+	}
+	if d.To-d.From > MaxCorrectWindow {
+		return verr("correct at most 31 days at a time")
+	}
+	if !model.Status(d.Status).Valid() {
+		return verr("invalid status %q", d.Status)
+	}
+	if r := strings.TrimSpace(d.Reason); r == "" || len(r) > 500 {
+		return verr("a reason (up to 500 characters) is required")
+	}
+	return nil
+}
 
 type DeleteByID struct {
 	ID string `json:"id"`

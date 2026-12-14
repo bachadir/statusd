@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -197,6 +198,7 @@ func (a *Admin) Handler() http.Handler {
 	mux.Handle("GET /components/{group}/{slug}", view(a.component))
 	mux.Handle("POST /components/{group}/{slug}/override", edit(a.setOverride))
 	mux.Handle("POST /components/{group}/{slug}/clear", edit(a.clearOverride))
+	mux.Handle("POST /components/{group}/{slug}/history", adm(a.correctHistory))
 
 	mux.Handle("GET /incidents", view(a.incidents))
 	mux.Handle("GET /incidents/new", edit(a.incidentForm))
@@ -464,7 +466,51 @@ func (a *Admin) component(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	a.render(w, r, s, http.StatusOK, "component", map[string]any{
 		"Title": c.Group.Name + " — " + c.Name, "Row": byID[c.ID], "Changes": changes, "Now": a.now().Unix(),
+		"Siblings": c.Group.Components, "HistoryReady": a.Node.ClusterSupports(r.Context(), "correct_history"),
 	})
+}
+
+// correctHistory rewrites a closed window of history for this component and any
+// picked components of the same group (store.CorrectHistory).
+func (a *Admin) correctHistory(w http.ResponseWriter, r *http.Request, s *Session) {
+	c := a.compFromPath(r)
+	if c == nil {
+		a.fail(w, r, s, store.ErrNotFound)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		a.fail(w, r, s, fmt.Errorf("%w: %v", store.ErrValidation, err))
+		return
+	}
+	d := store.CorrectHistory{Components: []string{c.ID}, Status: r.PostFormValue("status"), Reason: strings.TrimSpace(r.PostFormValue("reason"))}
+	for _, id := range r.PostForm["also"] {
+		if o := a.Cat.Component(id); o != nil && o.Group == c.Group && o.ID != c.ID && !slices.Contains(d.Components, id) {
+			d.Components = append(d.Components, id)
+		}
+	}
+	var err error
+	if d.From, err = parseUTC(r.PostFormValue("from")); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	if d.To, err = parseUTC(r.PostFormValue("to")); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	if err := d.Validate(); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	if !a.Node.ClusterSupports(r.Context(), "correct_history") {
+		a.fail(w, r, s, fmt.Errorf("%w: not every node runs a version that can correct history yet; deploy them all first", store.ErrValidation))
+		return
+	}
+	if err := a.submit(r, s, store.CmdCorrectHistory, d); err != nil {
+		a.fail(w, r, s, err)
+		return
+	}
+	msg := fmt.Sprintf("History corrected for %d component(s)", len(d.Components))
+	a.redirect(w, r, "/components/"+c.ID, msg)
 }
 
 var expiryChoices = map[string]time.Duration{"15m": 15 * time.Minute, "1h": time.Hour, "4h": 4 * time.Hour, "24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour}
